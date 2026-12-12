@@ -1,0 +1,174 @@
+# Classroom Guard - build all plugin DLLs and publish a release
+# (c) by Andreas Weller - https://www.andreas-weller.de/   GPL-2.0-or-later
+#
+# - every push / pull request: builds the two variants and checks each DLL against the real
+#   Veyon (every import must be exported by veyon-core.dll / Qt, the Qt version must fit)
+# - push of a tag "v1.2.3": additionally creates a DRAFT release with all DLLs, SHA-256 sums and
+#   the release text; you read it, then press "Publish release" on GitHub
+#
+# Variants (Windows 64-bit, Qt 6 only; Veyon before 4.9 (Qt 5) and 32-bit are not built here):
+#   classroom-guard-qt6-v411.dll  Veyon 4.11.x            (Qt 6.10)
+#   classroom-guard-qt6.dll       Veyon 4.9.x and 4.10.x  (Qt 6.7; checked against 4.9 and 4.10)
+
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.title }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: qt6-v411
+            title: Veyon 4.11 (Qt 6)
+            veyon: "4.11.4"
+            extra_check: ""
+            qt: "6.10.*"
+            qt_arch: win64_mingw
+            qt_tools: tools_mingw1310
+          - id: qt6
+            title: Veyon 4.9 and 4.10 (Qt 6)
+            veyon: "4.9.8"
+            extra_check: "4.10.4"
+            qt: "6.7.*"
+            qt_arch: win64_mingw
+            qt_tools: tools_mingw1310
+
+    steps:
+      - name: Check out the plugin
+        uses: actions/checkout@v4
+
+      - name: Check out the Veyon headers (v${{ matrix.veyon }})
+        uses: actions/checkout@v4
+        with:
+          repository: veyon/veyon
+          ref: v${{ matrix.veyon }}
+          path: veyon-src
+          fetch-depth: 1
+          submodules: false
+
+      - name: Install Qt ${{ matrix.qt }} (MinGW)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ matrix.qt }}
+          host: windows
+          target: desktop
+          arch: ${{ matrix.qt_arch }}
+          tools: ${{ matrix.qt_tools }}
+          cache: true
+
+      - name: Get Veyon ${{ matrix.veyon }} (to link against and to check)
+        shell: pwsh
+        run: |
+          . .\tools\ci-veyon.ps1
+          $dir = Get-Veyon -Version "${{ matrix.veyon }}" -Destination (Join-Path $env:RUNNER_TEMP "veyon-${{ matrix.veyon }}")
+          "VEYON_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build and check
+        shell: pwsh
+        run: |
+          $gpp = (Get-Command g++.exe).Source
+          $mingw = Split-Path $gpp
+          Write-Host "MinGW: $mingw"
+          "MINGW_BIN=$mingw" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          .\tools\build-windows.ps1 `
+            -VeyonDir $env:VEYON_DIR `
+            -VeyonSource (Join-Path $PWD "veyon-src") `
+            -QtDir $env:QT_ROOT_DIR `
+            -Mingw $mingw `
+            -BuildDir (Join-Path $PWD "build")
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Check against Veyon ${{ matrix.extra_check }} as well
+        if: matrix.extra_check != ''
+        shell: pwsh
+        run: |
+          . .\tools\ci-veyon.ps1
+          $dir = Get-Veyon -Version "${{ matrix.extra_check }}" -Destination (Join-Path $env:RUNNER_TEMP "veyon-${{ matrix.extra_check }}")
+          $qt = [regex]::Match($env:QT_ROOT_DIR, '(\d+\.\d+\.\d+)').Groups[1].Value
+          $dll = (Get-ChildItem .\dist -Filter "classroom-guard-*.dll" | Select-Object -First 1).FullName
+          .\tools\build-windows.ps1 -CheckOnly -Dll $dll -VeyonDir $dir -Mingw $env:MINGW_BIN -QtBuiltWith $qt -BuildDir (Join-Path $PWD "build")
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Collect files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item dist\classroom-guard-*.dll out\
+          Get-ChildItem out | Format-Table Name, Length
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: classroom-guard-${{ matrix.id }}
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: CHANGELOG.md must have a section for this tag
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          grep -qE "^## ${ver}( |$)" CHANGELOG.md || { echo "::error::CHANGELOG.md has no section '## ${ver}'. Add it (and remove '(unreleased)') before tagging."; exit 1; }
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: classroom-guard-*
+          merge-multiple: true
+
+      - name: Release text and checksums
+        run: |
+          cd artifacts
+          ls -l
+          sha256sum *.dll > SHA256SUMS.txt
+          cd ..
+          ver="${GITHUB_REF_NAME#v}"
+          # the section of this version in CHANGELOG.md
+          awk -v v="$ver" '
+            $0 ~ "^## " v "( |$)" { on=1; next }
+            on && /^## / { exit }
+            on { print }' CHANGELOG.md > changelog-part.md
+          [ -s changelog-part.md ] || echo "(see CHANGELOG.md)" > changelog-part.md
+          python3 - <<'PY'
+          import os, pathlib
+          t = pathlib.Path(".github/RELEASE_TEMPLATE.md").read_text(encoding="utf-8")
+          ver = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          sums = pathlib.Path("artifacts/SHA256SUMS.txt").read_text(encoding="utf-8")
+          note = ""
+          t = (t.replace("@VERSION@", ver)
+                .replace("@CHANGELOG@", pathlib.Path("changelog-part.md").read_text(encoding="utf-8").strip())
+                .replace("@SHA256@", sums.strip())
+                .replace("@NOTE@", note))
+          pathlib.Path("release-body.md").write_text(t, encoding="utf-8")
+          PY
+
+      - name: Create the draft release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          name: Classroom Guard ${{ github.ref_name }}
+          body_path: release-body.md
+          files: |
+            artifacts/*.dll
+            artifacts/SHA256SUMS.txt
+          fail_on_unmatched_files: true

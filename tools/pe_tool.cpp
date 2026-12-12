@@ -201,7 +201,19 @@ int main(int argc, char** argv)
 		std::ofstream out(argv[3]);
 		out << "LIBRARY \"" << module << "\"\nEXPORTS\n";
 		for (const auto& n : names)
-			out << n << "\n";
+		{
+			// plain names as they are; anything with other characters quoted, so that dlltool's
+			// .def parser takes the name literally (some exports contain characters it
+			// would read as syntax)
+			bool plain = !n.empty();
+			for (unsigned char c : n)
+				if (!(std::isalnum(c) || c == '_'))
+					plain = false;
+			if (plain)
+				out << n << "\n";
+			else
+				out << '"' << n << "\"\n";
+		}
 		std::printf("%zu exports written to %s\n", names.size(), argv[3]);
 		return out ? 0 : 2;
 	}

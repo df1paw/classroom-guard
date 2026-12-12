@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.1.0 (unreleased)
+## 2.1.0
 
 - Settings page showed 0 seconds for the notice duration when nothing was configured (the real default is 8). Default configuration is now documented in the user guide.
 - Fix: the toolbar buttons are no longer Veyon "Mode" features. Veyon sends Stop to all other

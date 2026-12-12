@@ -148,8 +148,32 @@ $def = Join-Path $BuildDir "veyon-core-installed.def"
 $lib = Join-Path $BuildDir "libveyon-core-installed.dll.a"
 & $peTool def $core $def
 if ($LASTEXITCODE -ne 0) { Fail "could not read the exports of $core" }
-& (Join-Path $Mingw "dlltool.exe") -d $def -l $lib -D "veyon-core.dll"
-if ($LASTEXITCODE -ne 0) { Fail "dlltool failed" }
+$coreFile = Get-Item $core
+Write-Host ("veyon-core.dll : {0} ({1:N0} bytes, {2})" -f $core, $coreFile.Length, $coreFile.VersionInfo.ProductVersion)
+$exportNames = @(& $peTool exports $core)
+Write-Host ("exports        : {0}" -f $exportNames.Count)
+# sanity check: the symbols every plugin needs must be there, or the link step would fail with
+# hundreds of "undefined reference" lines
+foreach ($needed in '_ZN9VeyonCore8instanceEv', '_ZN17ConfigurationPageC2EP7QWidget') {
+    if ($exportNames -notcontains $needed) {
+        Write-Host "Exports that contain 'VeyonCore':" -ForegroundColor Yellow
+        $exportNames | Where-Object { $_ -like '*VeyonCore*' } | Select-Object -First 15 | ForEach-Object { Write-Host "  $_" }
+        Fail "veyon-core.dll does not export $needed - it is not the DLL of a normal Veyon installation (unpacking problem?)."
+    }
+}
+$dlltoolOut = & (Join-Path $Mingw "dlltool.exe") -d $def -l $lib -D "veyon-core.dll" 2>&1
+$dlltoolOut | ForEach-Object { Write-Host $_ }
+# dlltool reports a syntax error in the .def file but still exits with 0 and writes a
+# library that lacks symbols - treat any error message as a failure
+if ($LASTEXITCODE -ne 0 -or ($dlltoolOut -match 'rror')) {
+    $m = [regex]::Match(($dlltoolOut -join "`n"), 'def file .*?:(\d+)')
+    if ($m.Success) {
+        $n = [int]$m.Groups[1].Value
+        Write-Host "Lines around the error in the .def file:" -ForegroundColor Yellow
+        Get-Content $def | Select-Object -Skip ([Math]::Max(0, $n - 4)) -First 8 | ForEach-Object { Write-Host "  $_" }
+    }
+    Fail "dlltool failed"
+}
 
 # --- 3. Veyon headers of the same version ------------------------------------------------
 Step "Veyon headers"
